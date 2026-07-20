@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>paperstraw telemetry</title>
+  <style>
+    body{font-family:system-ui,sans-serif;margin:2rem;max-width:70rem}
+    dl{display:grid;grid-template-columns:12rem 1fr;gap:.5rem 1rem}
+    dt{font-weight:700}
+    code{background:#eee;padding:.1rem .25rem;border-radius:.25rem}
+    table{border-collapse:collapse;width:100%;margin-top:1rem}
+    th,td{border-bottom:1px solid #ddd;padding:.4rem;text-align:left}
+    th{font-size:.85rem;text-transform:uppercase}
+    .ok{color:#17803a}.bad{color:#b42318}
+    @media(prefers-color-scheme:dark){body{background:#111;color:#eee}code{background:#222}th,td{border-color:#333}}
+  </style>
+</head>
+<body>
+  <h1>paperstraw telemetry</h1>
+  <dl>
+    <dt>Status</dt><dd id="status">loading</dd>
+    <dt>Server</dt><dd><code id="server"></code></dd>
+    <dt>Origin</dt><dd><code id="origin"></code></dd>
+    <dt>Connected at</dt><dd id="connected_at"></dd>
+    <dt>Last disconnect</dt><dd id="last_disconnected"></dd>
+    <dt>Last error</dt><dd id="last_error"></dd>
+    <dt>Requests</dt><dd id="requests"></dd>
+    <dt>Bytes</dt><dd id="bytes"></dd>
+  </dl>
+  <h2>Access log</h2>
+  <table>
+    <thead><tr><th>Time</th><th>Request</th><th>Status</th><th>Duration</th><th>Bytes</th><th>Error</th></tr></thead>
+    <tbody id="access_log"></tbody>
+  </table>
+  <script>
+    async function refresh() {
+      const r = await fetch('/api/telemetry', {cache:'no-store'});
+      const d = await r.json();
+      document.getElementById('status').textContent = d.connected ? 'connected' : 'disconnected';
+      document.getElementById('status').className = d.connected ? 'ok' : 'bad';
+      document.getElementById('server').textContent = d.server;
+      document.getElementById('origin').textContent = d.origin;
+      document.getElementById('connected_at').textContent = d.connectedAt || 'never';
+      document.getElementById('last_disconnected').textContent = d.lastDisconnected || 'never';
+      document.getElementById('last_error').textContent = d.lastError || '';
+      document.getElementById('requests').textContent = d.publicRequests + ' total, ' + d.completed + ' completed, ' + d.failed + ' failed';
+      document.getElementById('bytes').textContent = d.bytesIn + ' in, ' + d.bytesOut + ' out';
+      document.getElementById('access_log').innerHTML = d.requests.map(x => row(x)).join('');
+    }
+    function row(x) {
+      return '<tr><td>' + x.time + '</td><td><code>' + escapeHtml(x.method) + ' ' + escapeHtml(x.path) + '</code></td><td>' + (x.status || '') + '</td><td>' + x.durationMs + 'ms</td><td>' + x.bytesIn + '/' + x.bytesOut + '</td><td>' + escapeHtml(x.error || '') + '</td></tr>';
+    }
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
+    }
+    refresh();
+    setInterval(refresh, 1000);
+  </script>
+</body>
+</html>

@@ -1,0 +1,78 @@
+version: "2"
+
+run:
+  concurrency: 4
+linters:
+  default: all
+  disable:
+    - exhaustruct # -- deprecated
+    - gomodguard # -- deprecated
+    - wsl # -- deprecated
+  settings:
+    depguard:
+      rules:
+        main:
+          files:
+            - $all
+          allow:
+            - $gostd
+            - github.com/coder/websocket
+            - github.com/spf13/cobra
+            - github.com/spf13/viper
+            - github.com/stretchr/testify/assert
+            - github.com/stretchr/testify/require
+            - tkalus.dev/paperstraw
+    errorlint:
+      errorf: false
+    forbidigo:
+      forbid:
+        - pattern: ^fmt\.Print.*$
+          msg: Do not commit print statements
+        - pattern: ^slog.Debug$
+          msg: Use slog.DebugContext() instead
+        - pattern: ^slog.Error$
+          msg: Use slog.ErrorContext() instead
+        - pattern: ^slog.Info$
+          msg: Use slog.InfoContext() instead
+        - pattern: ^slog.Warn$
+          msg: Use slog.WarnContext() instead
+    importas:
+      alias:
+        - pkg: github.com/aws/aws-sdk-go-v2/config
+          alias: awsConfig
+        - pkg: google.golang.org/.+/(\w+)/v[0-9]+
+          alias: $1
+        - pkg: .+/(\w+)/v[0-9]+\.[0-9]+\.[0-9]+
+          alias: $1
+      no-unaliased: false
+      no-extra-aliases: true
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+      allow-unused: false
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - tkalus.dev/paperstraw
+  exclusions:
+    generated: lax
+    paths:
+      - third_party$
+      - builtin$
+      - examples$

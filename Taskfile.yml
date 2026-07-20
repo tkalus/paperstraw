@@ -1,0 +1,36 @@
+version: '3'
+
+tasks:
+  build:
+    desc: Build the paperstraw binary with CGO disabled
+    cmds:
+      - CGO_ENABLED=0 go build ./cmd/paperstraw
+
+  test:
+    desc: Run all Go tests
+    cmds:
+      - go test ./...
+
+  lint:
+    desc: Run golangci-lint
+    cmds:
+      - golangci-lint run ./...
+
+  arch:
+    desc: Run architecture lint when configured
+    cmds:
+      - go-arch-lint check
+
+  smoke:
+    desc: Run the local go run smoke test
+    cmds:
+      - ./scripts/smoke-go-run.sh
+
+  check:
+    desc: Run build, test, lint, architecture, and smoke checks
+    deps:
+      - build
+      - test
+      - lint
+      - arch
+      - smoke

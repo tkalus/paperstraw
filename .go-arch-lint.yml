@@ -1,0 +1,49 @@
+version: 3
+
+workdir: .
+
+components:
+  cmd: { in: cmd/** }
+  assets: { in: assets/** }
+  auth: { in: internal/auth/** }
+  client: { in: internal/client/** }
+  httputil: { in: internal/httputil/** }
+  protocol: { in: internal/protocol/** }
+  server: { in: internal/server/** }
+
+deps:
+  cmd:
+    anyVendorDeps: true
+    mayDependOn:
+      - client
+      - server
+  server:
+    anyVendorDeps: true
+    mayDependOn:
+      - server
+      - assets
+      - auth
+      - httputil
+      - protocol
+  client:
+    anyVendorDeps: true
+    mayDependOn:
+      - client
+      - assets
+      - auth
+      - httputil
+      - protocol
+  auth:
+    anyVendorDeps: true
+    mayDependOn:
+      - auth
+  httputil:
+    anyVendorDeps: true
+    mayDependOn:
+      - httputil
+  protocol:
+    anyVendorDeps: true
+    mayDependOn:
+      - protocol
+  assets:
+    anyVendorDeps: true

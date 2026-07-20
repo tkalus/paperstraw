@@ -1,0 +1,290 @@
+# paperstraw
+
+`paperstraw` is a tiny, self-hosted HTTP tunnel for temporarily exposing local development services to inbound traffic.
+
+It forwards public HTTP traffic from a server you control to one local HTTP origin behind a client:
+
+```text
+Public user
+  -> https://paperstraw.example.com/*
+  -> paperstraw server
+  -> WebSocket backhaul
+  -> paperstraw client
+  -> http://127.0.0.1:3000/*
+```
+
+The MVP is intentionally narrow:
+
+* One public server endpoint.
+* One exact public host.
+* One active tunnel at a time.
+* One local HTTP origin behind the client.
+* WebSocket-only backhaul.
+* Shared-seed bootstrap authentication.
+* Short-lived server-issued WebSocket session tokens.
+* Buffered HTTP request and response bodies.
+
+The reserved control prefix is `/_paperstraw/*`. Everything else is treated as public traffic and forwarded to the connected client.
+
+## Build
+
+```bash
+go test ./...
+CGO_ENABLED=0 go build ./cmd/paperstraw
+```
+
+This writes the binary to `./paperstraw`.
+
+## Quick Start
+
+Generate a shared seed:
+
+```bash
+openssl rand -base64 32 > seed.txt
+```
+
+Start a local origin:
+
+```bash
+python3 -m http.server 3000
+```
+
+Start the tunnel server:
+
+```bash
+./paperstraw server \
+  --listen :8080 \
+  --public-url http://localhost:8080 \
+  --auth-seed file:./seed.txt
+```
+
+Start the tunnel client in another terminal:
+
+```bash
+./paperstraw client \
+  --server http://localhost:8080 \
+  --auth-seed file:./seed.txt \
+  --port 3000
+```
+
+Fetch through the tunnel:
+
+```bash
+curl http://localhost:8080/
+```
+
+## Authentication Seed
+
+Both server and client must use the same auth seed.
+
+You can pass it directly:
+
+```bash
+--auth-seed 'some-long-random-secret'
+```
+
+Or read it from a file:
+
+```bash
+--auth-seed file:/etc/paperstraw/seed.txt
+--auth-seed file:./seed.txt
+```
+
+If `--auth-seed` is omitted, `paperstraw` reads `PAPERSTRAW_AUTH_SEED`:
+
+```bash
+export PAPERSTRAW_AUTH_SEED=file:./seed.txt
+```
+
+Relative `file:` paths resolve from the current working directory. File contents and literal seed values are trimmed before use.
+
+Treat the seed like a password. Do not commit it.
+
+## Server
+
+```bash
+./paperstraw server \
+  --listen :8080 \
+  --public-url https://paperstraw.example.com \
+  --auth-seed file:/etc/paperstraw/seed.txt
+```
+
+Required:
+
+* `--listen`
+* `--public-url`
+* `--auth-seed` or `PAPERSTRAW_AUTH_SEED`
+
+Common optional flags:
+
+* `--session-ttl`, default `10m`
+* `--request-timeout`, default `90s`
+* `--max-request-body-bytes`, default `10485760`
+* `--max-response-body-bytes`, default `10485760`
+* `--ws-ping-interval`, default `25s`
+* `--ws-pong-timeout`, default `10s`
+* `--auth-window`, default `30s`
+* `--auth-skew-windows`, default `1`
+
+`--public-url` is the source of truth for:
+
+* The exact public host accepted by the server.
+* The public scheme used for `X-Forwarded-Proto`.
+* The WebSocket URL returned to the client during session creation.
+
+Requests whose `Host` does not match the host from `--public-url` return `421 Misdirected Request`.
+
+## Client
+
+```bash
+./paperstraw client \
+  --server https://paperstraw.example.com \
+  --auth-seed file:$HOME/.config/paperstraw/seed.txt \
+  --port 3000
+```
+
+Required:
+
+* `--server`
+* `--port` for a local HTTP origin on `127.0.0.1`, or `--upstream-url` for an explicit HTTP/HTTPS upstream URL
+* `--auth-seed` or `PAPERSTRAW_AUTH_SEED`
+
+Common optional flags:
+
+* `--connect-timeout`, default `10s`
+* `--request-timeout`, default `90s`
+* `--max-response-body-bytes`, default `10485760`
+* `--reconnect-min-delay`, default `1s`
+* `--reconnect-max-delay`, default `30s`
+* `--conflict-retry-delay`, default `60s`
+* `--preserve-host`, default `false`
+* `--ws-ping-interval`, default `25s`
+* `--telemetry-port`, default `0` disabled
+
+The client reconnects until interrupted. If another client already owns the tunnel, the server returns `409 Conflict`; the client retries using `--conflict-retry-delay`.
+
+For common local development, use `--port` to forward to an HTTP service on `127.0.0.1`:
+
+```bash
+./paperstraw client --server https://paperstraw.example.com --auth-seed file:./seed.txt --port 3000
+./paperstraw client --server https://paperstraw.example.com --auth-seed file:./seed.txt --port=3000
+```
+
+For non-localhost targets, use the explicit upstream URL flag:
+
+```bash
+./paperstraw client --server https://paperstraw.example.com --auth-seed file:./seed.txt --upstream-url http://10.0.0.20:3000
+```
+
+With `--preserve-host`, the client sends the public host to the upstream as the request `Host`.
+
+Set `--telemetry-port` to expose a simple local status page:
+
+```bash
+./paperstraw client \
+  --server https://paperstraw.example.com \
+  --auth-seed file:./seed.txt \
+  --telemetry-port 4040 \
+  --port 3000
+```
+
+Then open `http://127.0.0.1:4040/` to see live connection status, request counts, byte counts, the last tunnel error, and an access-log table. The telemetry page polls `GET /api/telemetry` once per second.
+
+The client keeps request telemetry in memory. It retains the last 10 requests and any request from the last 60 seconds, whichever keeps more entries.
+
+## Reverse Proxy Deployment
+
+The usual deployment is to terminate TLS in a reverse proxy and run `paperstraw server` on local HTTP:
+
+```bash
+./paperstraw server \
+  --listen 127.0.0.1:8080 \
+  --public-url https://paperstraw.example.com \
+  --auth-seed file:/etc/paperstraw/seed.txt
+```
+
+Example Caddyfile:
+
+```caddyfile
+paperstraw.example.com {
+  reverse_proxy 127.0.0.1:8080
+}
+```
+
+For MVP, `paperstraw` does not trust incoming reverse-proxy headers such as `X-Forwarded-Proto`, `X-Forwarded-Host`, or `X-Forwarded-For`. It derives public scheme from `--public-url` and remote IP from the received connection.
+
+## HTTP Behavior
+
+`paperstraw` forwards non-control HTTP requests over the WebSocket backhaul as JSON messages with base64-encoded bodies.
+
+Important behavior:
+
+* Hop-by-hop headers are stripped.
+* `X-Forwarded-Host`, `X-Forwarded-Proto`, and `X-Forwarded-For` are added by the server.
+* Absolute-form request targets are normalized to path and query before forwarding.
+* `HEAD` responses do not write a response body to the public caller.
+* Public WebSocket upgrades and other public protocol upgrades return `501 Not Implemented`.
+* If no tunnel is connected, public requests return `503 Service Unavailable`.
+* If the local origin cannot be reached, public requests return `502 Bad Gateway`.
+* If the client does not respond before `--request-timeout`, public requests return `504 Gateway Timeout`.
+
+Gateway error responses are static HTML pages embedded into the binary from `assets/html`.
+
+Request and response bodies are buffered in memory. Streaming request or response bodies over multiple WebSocket frames are not supported.
+
+## Limits
+
+`paperstraw` does not currently provide:
+
+* Multiple users.
+* Multiple simultaneous tunnels.
+* Multiple public hosts, aliases, or wildcard hosts.
+* Subdomain routing.
+* TCP or UDP forwarding.
+* Browser admin UI.
+* OAuth/OIDC.
+* mTLS.
+* Streaming request/response bodies.
+* Persistent state or clustering.
+* Built-in automatic HTTPS. The `--auto-https` flag is reserved and currently returns a clear error.
+
+## Development
+
+Run tests:
+
+```bash
+go test ./...
+```
+
+Build a static binary:
+
+```bash
+CGO_ENABLED=0 go build ./cmd/paperstraw
+```
+
+Run the local smoke test through `go run`:
+
+```bash
+./scripts/smoke-go-run.sh
+```
+
+The smoke test starts:
+
+* `go run ./cmd/paperstraw/... server` on `http://localhost:3000`
+* `go run ./cmd/paperstraw/... client --port=8000` connected to that server
+* `python3 -m http.server` serving `./docs` on `http://localhost:8000`
+
+The client origin must be the Python server port, `8000`, not the public paperstraw server at `3000`. Pointing `--upstream-url` back at the paperstraw server creates a request loop that eventually times out.
+
+When scripting long-running `go run` processes, remember that `go run` starts a compiled child process. Killing only the wrapper process can leave the child listening on its port. The smoke script handles cleanup for this workflow.
+
+The code is organized as:
+
+```text
+cmd/paperstraw      CLI entrypoint
+internal/auth       shared-seed auth and seed loading
+internal/client     local-origin client and WebSocket backhaul
+internal/httputil   header and host helpers
+internal/protocol   WebSocket message types
+internal/server     public HTTP server and tunnel state
+```
