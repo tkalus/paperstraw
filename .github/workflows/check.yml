@@ -24,11 +24,12 @@ jobs:
         with:
           version: 3.x
 
-      - name: Set up go-arch-lint
+      - name: Set up golangci-lint and go-arch-lint
         uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
         with:
           minimum_release_age: 5d
           tool_versions: |
+            golangci-lint latest
             aqua:fe3dback/go-arch-lint latest
 
       - name: Run checks
