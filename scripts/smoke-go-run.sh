@@ -36,8 +36,6 @@ go run ./cmd/paperstraw/... server \
   --auth-seed="$AUTH_SEED" >"$tmpdir/server.log" 2>&1 &
 pids+=("$!")
 
-sleep 1
-
 go run ./cmd/paperstraw/... client \
   --server="$SERVER_URL" \
   --auth-seed "$AUTH_SEED" \
@@ -45,11 +43,43 @@ go run ./cmd/paperstraw/... client \
   --port="$origin_port" >"$tmpdir/client.log" 2>&1 &
 pids+=("$!")
 
-sleep 2
+wait_for_url() {
+  local url="$1"
+  local pid
+  for _ in {1..60}; do
+    if curl -fsS "$url" -o /dev/null 2>/dev/null; then
+      return 0
+    fi
+    for pid in "${pids[@]}"; do
+      if ! kill -0 "$pid" 2>/dev/null; then
+        echo "smoke test process $pid exited early" >&2
+        echo "--- server log ---" >&2
+        cat "$tmpdir/server.log" >&2 || true
+        echo "--- client log ---" >&2
+        cat "$tmpdir/client.log" >&2 || true
+        echo "--- python log ---" >&2
+        cat "$tmpdir/python.log" >&2 || true
+        return 1
+      fi
+    done
+    sleep 1
+  done
+  echo "timed out waiting for $url" >&2
+  echo "--- server log ---" >&2
+  cat "$tmpdir/server.log" >&2 || true
+  echo "--- client log ---" >&2
+  cat "$tmpdir/client.log" >&2 || true
+  echo "--- python log ---" >&2
+  cat "$tmpdir/python.log" >&2 || true
+  return 1
+}
 
-for pid in "${pids[@]}"; do
-  if ! kill -0 "$pid" 2>/dev/null; then
-    echo "smoke test process $pid exited early" >&2
+if ! wait_for_url "$SERVER_URL/"; then
+  exit 1
+fi
+
+if ! curl -fsS "$SERVER_URL/" >/tmp/paperstraw-smoke-response.html; then
+    echo "failed to fetch tunneled origin" >&2
     echo "--- server log ---" >&2
     cat "$tmpdir/server.log" >&2 || true
     echo "--- client log ---" >&2
@@ -57,11 +87,18 @@ for pid in "${pids[@]}"; do
     echo "--- python log ---" >&2
     cat "$tmpdir/python.log" >&2 || true
     exit 1
-  fi
-done
+fi
 
-curl -fsS "$SERVER_URL/" >/tmp/paperstraw-smoke-response.html
-curl -fsS "http://127.0.0.1:$telemetry_port/" >/tmp/paperstraw-smoke-telemetry.html
+if ! wait_for_url "http://127.0.0.1:$telemetry_port/"; then
+  exit 1
+fi
+
+if ! curl -fsS "http://127.0.0.1:$telemetry_port/" >/tmp/paperstraw-smoke-telemetry.html; then
+    echo "failed to fetch telemetry page" >&2
+    echo "--- client log ---" >&2
+    cat "$tmpdir/client.log" >&2 || true
+    exit 1
+fi
 
 echo "smoke test passed: $SERVER_URL/ returned $(wc -c </tmp/paperstraw-smoke-response.html | tr -d ' ') bytes"
 echo "telemetry page returned $(wc -c </tmp/paperstraw-smoke-telemetry.html | tr -d ' ') bytes"
