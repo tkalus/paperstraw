@@ -1,0 +1,35 @@
+name: Check
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Task
+        uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2.2.0
+        with:
+          version: 3.x
+
+      - name: Set up go-arch-lint
+        uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+        with:
+          minimum_release_age: 5d
+          tool_versions: |
+            go-arch-lint latest
+
+      - name: Run checks
+        run: task check
