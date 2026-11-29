@@ -29,7 +29,7 @@ jobs:
         with:
           minimum_release_age: 5d
           tool_versions: |
-            go-arch-lint latest
+            aqua:fe3dback/go-arch-lint latest
 
       - name: Run checks
         run: task check
