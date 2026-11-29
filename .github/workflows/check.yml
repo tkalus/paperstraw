@@ -26,4 +26,4 @@ jobs:
           install: true
 
       - name: Run checks
-        run: task check
+        run: task lint arch test build smoke
