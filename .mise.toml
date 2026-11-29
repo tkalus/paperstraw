@@ -1,0 +1,4 @@
+[tools]
+"aqua:fe3dback/go-arch-lint" = "latest"
+golangci-lint = "latest"
+task = "latest"

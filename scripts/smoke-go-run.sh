@@ -2,62 +2,84 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SERVER_URL="http://localhost:3000"
 AUTH_SEED="1234"
 
 tmpdir="$(mktemp -d)"
 pids=()
 
-kill_stale() {
-  set +e
-  for port in 3000 4040 8000; do
-    listener_pid="$(lsof -tiTCP:$port -sTCP:LISTEN 2>/dev/null || true)"
-    if [[ -n "$listener_pid" ]]; then
-      kill $listener_pid 2>/dev/null || true
-    fi
-  done
-  client_pids="$(pgrep -f 'paperstraw client --server=http://localhost:3000' 2>/dev/null || true)"
-  if [[ -n "$client_pids" ]]; then
-    kill $client_pids 2>/dev/null || true
-  fi
-  set -e
+free_port() {
+  python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
 }
+
+server_port="$(free_port)"
+origin_port="$(free_port)"
+telemetry_port="$(free_port)"
+SERVER_URL="http://127.0.0.1:$server_port"
 
 cleanup() {
   set +e
   for pid in "${pids[@]}"; do
     kill "$pid" 2>/dev/null || true
   done
-  kill_stale
   rm -rf "$tmpdir"
 }
 trap cleanup EXIT INT TERM
 
 cd "$ROOT_DIR"
-kill_stale
 
-python3 -m http.server -b 127.0.0.1 -d docs 8000 >"$tmpdir/python.log" 2>&1 &
+python3 -m http.server -b 127.0.0.1 -d docs "$origin_port" >"$tmpdir/python.log" 2>&1 &
 pids+=("$!")
 
 go run ./cmd/paperstraw/... server \
+  --listen="127.0.0.1:$server_port" \
   --public-url="$SERVER_URL" \
   --auth-seed="$AUTH_SEED" >"$tmpdir/server.log" 2>&1 &
 pids+=("$!")
 
-sleep 1
-
 go run ./cmd/paperstraw/... client \
   --server="$SERVER_URL" \
   --auth-seed "$AUTH_SEED" \
-  --telemetry-port=4040 \
-  --port=8000 >"$tmpdir/client.log" 2>&1 &
+  --telemetry-port="$telemetry_port" \
+  --port="$origin_port" >"$tmpdir/client.log" 2>&1 &
 pids+=("$!")
 
-sleep 2
+wait_for_url() {
+  local url="$1"
+  local pid
+  for _ in {1..60}; do
+    if curl -fsS "$url" -o /dev/null 2>/dev/null; then
+      return 0
+    fi
+    for pid in "${pids[@]}"; do
+      if ! kill -0 "$pid" 2>/dev/null; then
+        echo "smoke test process $pid exited early" >&2
+        echo "--- server log ---" >&2
+        cat "$tmpdir/server.log" >&2 || true
+        echo "--- client log ---" >&2
+        cat "$tmpdir/client.log" >&2 || true
+        echo "--- python log ---" >&2
+        cat "$tmpdir/python.log" >&2 || true
+        return 1
+      fi
+    done
+    sleep 1
+  done
+  echo "timed out waiting for $url" >&2
+  echo "--- server log ---" >&2
+  cat "$tmpdir/server.log" >&2 || true
+  echo "--- client log ---" >&2
+  cat "$tmpdir/client.log" >&2 || true
+  echo "--- python log ---" >&2
+  cat "$tmpdir/python.log" >&2 || true
+  return 1
+}
 
-for pid in "${pids[@]}"; do
-  if ! kill -0 "$pid" 2>/dev/null; then
-    echo "smoke test process $pid exited early" >&2
+if ! wait_for_url "$SERVER_URL/"; then
+  exit 1
+fi
+
+if ! curl -fsS "$SERVER_URL/" >/tmp/paperstraw-smoke-response.html; then
+    echo "failed to fetch tunneled origin" >&2
     echo "--- server log ---" >&2
     cat "$tmpdir/server.log" >&2 || true
     echo "--- client log ---" >&2
@@ -65,11 +87,18 @@ for pid in "${pids[@]}"; do
     echo "--- python log ---" >&2
     cat "$tmpdir/python.log" >&2 || true
     exit 1
-  fi
-done
+fi
 
-curl -fsS "$SERVER_URL/" >/tmp/paperstraw-smoke-response.html
-curl -fsS "http://127.0.0.1:4040/" >/tmp/paperstraw-smoke-telemetry.html
+if ! wait_for_url "http://127.0.0.1:$telemetry_port/"; then
+  exit 1
+fi
+
+if ! curl -fsS "http://127.0.0.1:$telemetry_port/" >/tmp/paperstraw-smoke-telemetry.html; then
+    echo "failed to fetch telemetry page" >&2
+    echo "--- client log ---" >&2
+    cat "$tmpdir/client.log" >&2 || true
+    exit 1
+fi
 
 echo "smoke test passed: $SERVER_URL/ returned $(wc -c </tmp/paperstraw-smoke-response.html | tr -d ' ') bytes"
 echo "telemetry page returned $(wc -c </tmp/paperstraw-smoke-telemetry.html | tr -d ' ') bytes"
