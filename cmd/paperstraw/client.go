@@ -34,6 +34,9 @@ func newClientCommand() *cobra.Command {
 	flags.String("auth-seed", "", "auth seed literal or file:<path>")
 	flags.Duration("connect-timeout", defaultConnectTimeout, "connect timeout")
 	flags.Duration("request-timeout", defaultRequestTimeout, "request timeout")
+	flags.Int("grpc-max-streams", defaultGRPCMaxStreams, "maximum concurrent gRPC streams (1-256)")
+	flags.Duration("grpc-stream-timeout", 0, "maximum gRPC stream lifetime, 0 disables")
+	flags.Duration("grpc-idle-timeout", 0, "maximum gRPC stream idle time, 0 disables")
 	flags.Int64("max-response-body-bytes", defaultBodyLimit, "max response body bytes")
 	flags.Duration("reconnect-min-delay", defaultReconnectMinDelay, "reconnect min delay")
 	flags.Duration("reconnect-max-delay", defaultReconnectMaxDelay, "reconnect max delay")
@@ -50,6 +53,9 @@ func newClientCommand() *cobra.Command {
 		"auth-seed",
 		"connect-timeout",
 		"request-timeout",
+		"grpc-max-streams",
+		"grpc-stream-timeout",
+		"grpc-idle-timeout",
 		"max-response-body-bytes",
 		"reconnect-min-delay",
 		"reconnect-max-delay",
@@ -70,6 +76,10 @@ func newClientCommand() *cobra.Command {
 }
 
 func runClient(cmd *cobra.Command, settings *viper.Viper, _ []string) error {
+	if settings.GetInt("grpc-max-streams") < 1 || settings.GetInt("grpc-max-streams") > 256 {
+		return errGRPCMaxStreams
+	}
+
 	cfg := client.Config{
 		Server:               settings.GetString("server"),
 		Port:                 settings.GetString("port"),
@@ -77,6 +87,11 @@ func runClient(cmd *cobra.Command, settings *viper.Viper, _ []string) error {
 		AuthSeed:             settings.GetString("auth-seed"),
 		ConnectTimeout:       settings.GetDuration("connect-timeout"),
 		RequestTimeout:       settings.GetDuration("request-timeout"),
+		GRPCMaxStreams:       settings.GetInt("grpc-max-streams"),
+		GRPCStreamTimeout:    settings.GetDuration("grpc-stream-timeout"),
+		GRPCIdleTimeout:      settings.GetDuration("grpc-idle-timeout"),
+		GRPCRootCAs:          nil,
+		HTTPClient:           nil,
 		MaxResponseBodyBytes: settings.GetInt64("max-response-body-bytes"),
 		ReconnectMinDelay:    settings.GetDuration("reconnect-min-delay"),
 		ReconnectMaxDelay:    settings.GetDuration("reconnect-max-delay"),

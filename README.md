@@ -23,8 +23,85 @@ The MVP is intentionally narrow:
 * Shared-seed bootstrap authentication.
 * Short-lived server-issued WebSocket session tokens.
 * Buffered HTTP request and response bodies.
+* Native gRPC streaming over HTTP/2.
 
 The reserved control prefix is `/_paperstraw/*`. Everything else is treated as public traffic and forwarded to the connected client.
+
+## gRPC
+
+For direct local development, run the server with an `http://` public URL and
+the client with an `http://` gRPC origin. Both gRPC-facing connections use
+cleartext HTTP/2 (h2c):
+
+```bash
+./paperstraw server --listen :8080 --public-url http://localhost:8080 --auth-seed file:./seed.txt
+./paperstraw client --server http://localhost:8080 --upstream-url http://127.0.0.1:50051 --auth-seed file:./seed.txt
+grpcurl -plaintext localhost:8080 list
+```
+
+Direct h2c provides no transport encryption. Use it only on a trusted network,
+or put a TLS-terminating reverse proxy in front of Paperstraw.
+
+The `list` command requires the origin to expose gRPC server reflection.
+Otherwise, provide `grpcurl` with the service's protobuf definitions.
+
+For a TLS origin, set `--upstream-url` to an `https://` URL whose certificate
+is trusted by the client's system CA store and matches the origin hostname.
+Paperstraw verifies the certificate and requires HTTP/2. The client still
+connects to the same fixed origin for HTTP and gRPC.
+
+```bash
+./paperstraw client \
+  --server https://paperstraw.example.com \
+  --upstream-url https://grpc.internal.example.com:50051 \
+  --auth-seed file:./seed.txt
+```
+
+When Caddy terminates public TLS, route gRPC to Paperstraw using h2c and
+route other requests, including the WebSocket control connection, over
+HTTP/1.1:
+
+```caddyfile
+paperstraw.example.com {
+    @grpc header Content-Type application/grpc*
+    reverse_proxy @grpc h2c://127.0.0.1:8080
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+Run Paperstraw with `--listen 127.0.0.1:8080` and
+`--public-url https://paperstraw.example.com`. HTTP/2 is required on both
+gRPC-facing hops. If calls fail, check the content type, HTTP version on each
+hop, origin certificate and hostname, exact public host, and tunnel status.
+Public WebSocket forwarding and gRPC-Web are not supported.
+
+`UNAVAILABLE` can indicate a disconnected tunnel, an unreachable origin, or
+an origin TLS verification failure. Check the Paperstraw logs and confirm the
+origin certificate is trusted and valid for the hostname in `--upstream-url`.
+`RESOURCE_EXHAUSTED` indicates that a stream or metadata limit was reached.
+`DEADLINE_EXCEEDED` can come from the caller's deadline or a configured stream
+timeout. Paperstraw does not replay calls interrupted by reconnects.
+
+The `--grpc-max-streams` flag is available on both server and client. It
+defaults to 128 and accepts 1 through 256. Each side applies its own limit.
+`--grpc-stream-timeout` sets a maximum lifetime on either side and defaults to
+`0`, meaning no fixed lifetime. `--grpc-idle-timeout` limits time without
+stream data or response headers and also defaults to `0`. The ordinary
+`--request-timeout` and HTTP body-size limits do not apply to gRPC. Each
+stream has a 64 KiB receive window in each direction, with data chunks up to
+16 KiB and metadata blocks up to 64 KiB. Interrupted calls are not replayed.
+
+Buffered HTTP envelopes are fragmented on the backhaul, but remain fully
+buffered at the HTTP endpoints. Each tunnel endpoint has a reassembly budget
+of at least 16 MiB and permits up to 64 concurrent envelope transfers. The
+budget grows with the configured HTTP body limit, accounting for base64
+expansion and envelope overhead. An envelope can be rejected when concurrent
+transfers exhaust that budget. Large headers and JSON escaping also count
+against it.
+
+The streaming protocol is a breaking change. Upgrade the server and client
+together during a short interruption. Mixed versions are unsupported and may
+not be detected when the tunnel connects.
 
 ## Build
 
@@ -203,10 +280,12 @@ The usual deployment is to terminate TLS in a reverse proxy and run `paperstraw 
   --auth-seed file:/etc/paperstraw/seed.txt
 ```
 
-Example Caddyfile:
+Example Caddyfile for HTTP and gRPC:
 
 ```caddyfile
 paperstraw.example.com {
+  @grpc header Content-Type application/grpc*
+  reverse_proxy @grpc h2c://127.0.0.1:8080
   reverse_proxy 127.0.0.1:8080
 }
 ```
@@ -224,13 +303,14 @@ Important behavior:
 * Absolute-form request targets are normalized to path and query before forwarding.
 * `HEAD` responses do not write a response body to the public caller.
 * Public WebSocket upgrades and other public protocol upgrades return `501 Not Implemented`.
-* If no tunnel is connected, public requests return `503 Service Unavailable`.
-* If the local origin cannot be reached, public requests return `502 Bad Gateway`.
-* If the client does not respond before `--request-timeout`, public requests return `504 Gateway Timeout`.
+* If no tunnel is connected, ordinary HTTP requests return `503 Service Unavailable`.
+* If the local origin cannot be reached, ordinary HTTP requests return `502 Bad Gateway`.
+* If the client does not respond before `--request-timeout`, ordinary HTTP requests return `504 Gateway Timeout`.
 
 Gateway error responses are static HTML pages embedded into the binary from `assets/html`.
 
-Request and response bodies are buffered in memory. Streaming request or response bodies over multiple WebSocket frames are not supported.
+Ordinary HTTP request and response bodies are buffered in memory. Native gRPC
+uses the separate streaming path described above.
 
 ## Limits
 
@@ -244,7 +324,7 @@ Request and response bodies are buffered in memory. Streaming request or respons
 * Browser admin UI.
 * OAuth/OIDC.
 * mTLS.
-* Streaming request/response bodies.
+* General streaming for non-gRPC HTTP requests or responses.
 * Persistent state or clustering.
 * Built-in automatic HTTPS. The `--auto-https` flag is reserved and currently returns a clear error.
 
