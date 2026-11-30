@@ -19,6 +19,9 @@ builds:
       - -trimpath
     ldflags:
       - -s -w
+    hooks:
+      post:
+        - sh -c 'mkdir -p release-bin && cp "$1" "release-bin/$2-$3"' -- "{{ .Path }}" "{{ .Os }}" "{{ .Arch }}"
 
 archives:
   - id: binaries

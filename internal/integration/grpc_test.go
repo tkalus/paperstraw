@@ -297,6 +297,13 @@ func TestGRPCVerifiedTLSOrigin(t *testing.T) {
 
 		return callErr == nil && response.GetStatus() == grpc_health_v1.HealthCheckResponse_SERVING
 	}, 5*time.Second, 50*time.Millisecond)
+
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address+"/readyz", nil)
+	require.NoError(t, err)
+	response, err := http.DefaultClient.Do(request)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	require.Equal(t, http.StatusOK, response.StatusCode)
 }
 
 func TestGRPCThroughReverseProxy(t *testing.T) {

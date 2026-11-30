@@ -25,7 +25,13 @@ The MVP is intentionally narrow:
 * Buffered HTTP request and response bodies.
 * Native gRPC streaming over HTTP/2.
 
-The reserved control prefix is `/_paperstraw/*`. Everything else is treated as public traffic and forwarded to the connected client.
+The reserved control prefix is `/_paperstraw/*`. GET and HEAD requests to
+`/healthz` and `/readyz` are also reserved, as is the gRPC AWS ALB health-check
+method `/AWS.ALB/healthcheck`. Other traffic is forwarded to the connected client.
+Health checks bypass host validation: `/healthz` reports that the server is up,
+while `/readyz` returns 200 only when a client is connected (otherwise 503).
+Use liveness rather than readiness for ECS task health: a disconnected client
+does not mean the server needs replacing.
 
 ## gRPC
 

@@ -200,6 +200,10 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) handle(response http.ResponseWriter, request *http.Request) {
+	if s.health(response, request) {
+		return
+	}
+
 	if !s.hostOK(request.Host) {
 		response.Header().Set("Cache-Control", "no-store")
 		http.Error(response, "misdirected", http.StatusMisdirectedRequest)
@@ -227,6 +231,47 @@ func (s *Server) handle(response http.ResponseWriter, request *http.Request) {
 	}
 
 	s.handlePublic(response, request)
+}
+
+func (s *Server) health(response http.ResponseWriter, request *http.Request) bool {
+	if request.URL.Path == "/AWS.ALB/healthcheck" && request.Method == http.MethodPost &&
+		request.ProtoMajor == 2 && isGRPC(request) {
+		response.Header().Set("Content-Type", "application/grpc")
+		response.Header().Set("Grpc-Status", "0")
+		response.WriteHeader(http.StatusOK)
+
+		return true
+	}
+
+	if request.Method != http.MethodGet && request.Method != http.MethodHead {
+		return false
+	}
+
+	switch request.URL.Path {
+	case "/healthz":
+		response.Header().Set("Cache-Control", "no-store")
+		response.WriteHeader(http.StatusOK)
+
+		return true
+	case "/readyz":
+		s.mu.Lock()
+		ready := s.tunnel != nil
+		s.mu.Unlock()
+
+		response.Header().Set("Cache-Control", "no-store")
+
+		if !ready {
+			response.WriteHeader(http.StatusServiceUnavailable)
+
+			return true
+		}
+
+		response.WriteHeader(http.StatusOK)
+
+		return true
+	}
+
+	return false
 }
 
 func (s *Server) session(response http.ResponseWriter, request *http.Request) {
