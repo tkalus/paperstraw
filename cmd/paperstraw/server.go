@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -11,6 +12,8 @@ import (
 	"tkalus.dev/paperstraw/internal/server"
 )
 
+var errGRPCMaxStreams = errors.New("grpc-max-streams must be between 1 and 256")
+
 const (
 	defaultSessionTTL      = 10 * time.Minute
 	defaultRequestTimeout  = 90 * time.Second
@@ -19,6 +22,7 @@ const (
 	defaultPongTimeout     = 10 * time.Second
 	defaultAuthWindow      = 30 * time.Second
 	defaultAuthSkewWindows = 1
+	defaultGRPCMaxStreams  = 128
 )
 
 func newServerCommand() *cobra.Command {
@@ -36,6 +40,9 @@ func newServerCommand() *cobra.Command {
 	flags.String("listen", "127.0.0.1:3000", "listen address")
 	flags.Duration("session-ttl", defaultSessionTTL, "session ttl")
 	flags.Duration("request-timeout", defaultRequestTimeout, "request timeout")
+	flags.Int("grpc-max-streams", defaultGRPCMaxStreams, "maximum concurrent gRPC streams (1-256)")
+	flags.Duration("grpc-stream-timeout", 0, "maximum gRPC stream lifetime, 0 disables")
+	flags.Duration("grpc-idle-timeout", 0, "maximum gRPC stream idle time, 0 disables")
 	flags.Int64("max-request-body-bytes", defaultBodyLimit, "max request body bytes")
 	flags.Int64("max-response-body-bytes", defaultBodyLimit, "max response body bytes")
 	flags.Duration("ws-ping-interval", defaultPingInterval, "websocket ping interval")
@@ -53,6 +60,9 @@ func newServerCommand() *cobra.Command {
 		"listen",
 		"session-ttl",
 		"request-timeout",
+		"grpc-max-streams",
+		"grpc-stream-timeout",
+		"grpc-idle-timeout",
 		"max-request-body-bytes",
 		"max-response-body-bytes",
 		"ws-ping-interval",
@@ -88,12 +98,19 @@ func runServer(cmd *cobra.Command, settings *viper.Viper, _ []string) error {
 		return errAutoHTTPSUnimplemented
 	}
 
+	if settings.GetInt("grpc-max-streams") < 1 || settings.GetInt("grpc-max-streams") > 256 {
+		return errGRPCMaxStreams
+	}
+
 	cfg := server.Config{
 		Listen:               settings.GetString("listen"),
 		PublicURL:            settings.GetString("public-url"),
 		AuthSeed:             settings.GetString("auth-seed"),
 		SessionTTL:           settings.GetDuration("session-ttl"),
 		RequestTimeout:       settings.GetDuration("request-timeout"),
+		GRPCMaxStreams:       settings.GetInt("grpc-max-streams"),
+		GRPCStreamTimeout:    settings.GetDuration("grpc-stream-timeout"),
+		GRPCIdleTimeout:      settings.GetDuration("grpc-idle-timeout"),
 		MaxRequestBodyBytes:  settings.GetInt64("max-request-body-bytes"),
 		MaxResponseBodyBytes: settings.GetInt64("max-response-body-bytes"),
 		WSPingInterval:       settings.GetDuration("ws-ping-interval"),

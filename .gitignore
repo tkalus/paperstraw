@@ -1,3 +1,7 @@
 dist/**
+release-bin/
 paperstraw
 seed.txt
+**/.terraform/
+**/*.tfstate
+**/*.tfstate.*

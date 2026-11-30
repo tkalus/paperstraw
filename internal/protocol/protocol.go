@@ -3,7 +3,21 @@ package protocol
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 )
+
+const envelopeAllowance = int64(1 << 20)
+const minimumReadLimit = int64(16 << 20)
+const base64InputBlock = 3
+
+// ReadLimit includes base64 expansion and envelope overhead for buffered HTTP.
+func ReadLimit(bodyLimit int64) int64 {
+	if bodyLimit >= (math.MaxInt64-envelopeAllowance)/4*3 {
+		return math.MaxInt64
+	}
+
+	return max(minimumReadLimit, ((bodyLimit+base64InputBlock-1)/base64InputBlock)*4+envelopeAllowance)
+}
 
 const (
 	TypeRequest  = "request"

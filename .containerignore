@@ -1,0 +1,8 @@
+.git
+.github
+dist
+paperstraw
+seed.txt
+**/.terraform/
+**/*.tfstate
+**/*.tfstate.*

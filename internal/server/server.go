@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +24,7 @@ import (
 )
 
 var errPublicURLHostRequired = errors.New("public-url must include scheme and host")
+var errStreamConfig = errors.New("invalid gRPC stream limits")
 
 const (
 	defaultServerSessionTTL      = 10 * time.Minute
@@ -45,6 +47,9 @@ type Config struct {
 	WSPingInterval, WSPongTimeout time.Duration
 	AuthWindow                    time.Duration
 	AuthSkewWindows               int
+	GRPCMaxStreams                int
+	GRPCStreamTimeout             time.Duration
+	GRPCIdleTimeout               time.Duration
 	Log                           *slog.Logger
 }
 
@@ -58,12 +63,15 @@ type Server struct {
 	sessions   map[string]time.Time
 	tunnel     *tunnel
 	pending    map[string]chan result
+	streams    map[string]*protocol.Stream
 	seq        uint64
+	budget     *protocol.ByteBudget
 }
 
 type tunnel struct {
-	conn    *websocket.Conn
-	writeMu sync.Mutex
+	conn      *websocket.Conn
+	writer    *protocol.Writer
+	fragments *protocol.FragmentLink
 }
 type result struct {
 	resp *protocol.Response
@@ -71,7 +79,14 @@ type result struct {
 }
 
 func New(cfg Config) (*Server, error) {
+	if cfg.GRPCMaxStreams == 0 {
+		cfg.GRPCMaxStreams = 128
+	}
+
 	cfg = applyDefaults(cfg)
+	if cfg.GRPCMaxStreams < 1 || cfg.GRPCMaxStreams > 256 || cfg.GRPCStreamTimeout < 0 || cfg.GRPCIdleTimeout < 0 {
+		return nil, errStreamConfig
+	}
 
 	seed, err := auth.ReadSeedSource(cfg.AuthSeed)
 	if err != nil {
@@ -95,6 +110,8 @@ func New(cfg Config) (*Server, error) {
 	server.verifier = auth.NewVerifier(seed, cfg.AuthWindow, cfg.AuthSkewWindows)
 	server.sessions = map[string]time.Time{}
 	server.pending = map[string]chan result{}
+	server.streams = map[string]*protocol.Stream{}
+	server.budget = protocol.NewByteBudget(protocol.DefaultStreamBudget)
 
 	return server, nil
 }
@@ -143,10 +160,21 @@ func (s *Server) Run(ctx context.Context) error {
 	httpServer := new(http.Server)
 	httpServer.Addr = s.cfg.Listen
 	httpServer.Handler = s.Handler()
+	httpServer.Protocols = new(http.Protocols)
+	httpServer.Protocols.SetHTTP1(true)
+	httpServer.Protocols.SetUnencryptedHTTP2(true)
 	httpServer.ReadHeaderTimeout = serverReadHeaderTimeout
 
 	go func() {
 		<-ctx.Done()
+
+		s.mu.Lock()
+		active := s.tunnel
+		s.mu.Unlock()
+
+		if active != nil {
+			_ = active.conn.CloseNow()
+		}
 
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), serverShutdownTimeout)
 		defer cancel()
@@ -172,6 +200,10 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) handle(response http.ResponseWriter, request *http.Request) {
+	if s.health(response, request) {
+		return
+	}
+
 	if !s.hostOK(request.Host) {
 		response.Header().Set("Cache-Control", "no-store")
 		http.Error(response, "misdirected", http.StatusMisdirectedRequest)
@@ -192,7 +224,54 @@ func (s *Server) handle(response http.ResponseWriter, request *http.Request) {
 		return
 	}
 
+	if isGRPC(request) && !isUpgradeRequest(request) {
+		s.routeGRPC(response, request)
+
+		return
+	}
+
 	s.handlePublic(response, request)
+}
+
+func (s *Server) health(response http.ResponseWriter, request *http.Request) bool {
+	if request.URL.Path == "/AWS.ALB/healthcheck" && request.Method == http.MethodPost &&
+		request.ProtoMajor == 2 && isGRPC(request) {
+		response.Header().Set("Content-Type", "application/grpc")
+		response.Header().Set("Grpc-Status", "0")
+		response.WriteHeader(http.StatusOK)
+
+		return true
+	}
+
+	if request.Method != http.MethodGet && request.Method != http.MethodHead {
+		return false
+	}
+
+	switch request.URL.Path {
+	case "/healthz":
+		response.Header().Set("Cache-Control", "no-store")
+		response.WriteHeader(http.StatusOK)
+
+		return true
+	case "/readyz":
+		s.mu.Lock()
+		ready := s.tunnel != nil
+		s.mu.Unlock()
+
+		response.Header().Set("Cache-Control", "no-store")
+
+		if !ready {
+			response.WriteHeader(http.StatusServiceUnavailable)
+
+			return true
+		}
+
+		response.WriteHeader(http.StatusOK)
+
+		return true
+	}
+
+	return false
 }
 
 func (s *Server) session(response http.ResponseWriter, request *http.Request) {
@@ -244,9 +323,10 @@ func (s *Server) session(response http.ResponseWriter, request *http.Request) {
 	response.WriteHeader(http.StatusCreated)
 
 	err = json.NewEncoder(response).Encode(map[string]string{
-		"token":         tok,
-		"expires_at":    exp.UTC().Format(time.RFC3339),
-		"websocket_url": fmt.Sprintf("%s://%s/_paperstraw/connect", scheme, s.public.Host),
+		"token":                  tok,
+		"expires_at":             exp.UTC().Format(time.RFC3339),
+		"websocket_url":          fmt.Sprintf("%s://%s/_paperstraw/connect", scheme, s.public.Host),
+		"max_request_body_bytes": strconv.FormatInt(s.cfg.MaxRequestBodyBytes, 10),
 	})
 	if err != nil {
 		s.cfg.Log.Warn("session_response_encode_failed", "error", err)
@@ -261,13 +341,7 @@ func (s *Server) connect(response http.ResponseWriter, request *http.Request) {
 	}
 
 	tok := strings.TrimPrefix(request.Header.Get("Authorization"), "Bearer ")
-	if tok == "" {
-		response.WriteHeader(http.StatusUnauthorized)
-
-		return
-	}
-
-	if !s.consume(tok) {
+	if tok == "" || !s.consume(tok) {
 		response.WriteHeader(http.StatusUnauthorized)
 
 		return
@@ -282,13 +356,32 @@ func (s *Server) connect(response http.ResponseWriter, request *http.Request) {
 	}
 	s.mu.Unlock()
 
+	s.acceptTunnel(response, request)
+}
+
+func (s *Server) acceptTunnel(response http.ResponseWriter, request *http.Request) {
 	conn, err := websocket.Accept(response, request, nil)
 	if err != nil {
 		return
 	}
 
+	conn.SetReadLimit(protocol.ReadLimit(s.cfg.MaxResponseBodyBytes))
+
 	activeTunnel := new(tunnel)
 	activeTunnel.conn = conn
+	activeTunnel.writer = protocol.NewWriter(request.Context(), func(ctx context.Context, message any) error {
+		return wsjson.Write(ctx, conn, message)
+	}, s.budget)
+
+	activeTunnel.fragments, err = protocol.NewFragmentLink(
+		activeTunnel.writer, protocol.FragmentBudget(s.cfg.MaxResponseBodyBytes), s.cfg.RequestTimeout,
+	)
+	if err != nil {
+		_ = conn.CloseNow()
+
+		return
+	}
+	defer activeTunnel.fragments.Close()
 
 	s.mu.Lock()
 	if s.tunnel != nil {
@@ -323,12 +416,21 @@ func (s *Server) disconnect(activeTunnel *tunnel) {
 
 	pending := s.pending
 	s.pending = map[string]chan result{}
+	streams := s.streams
+	s.streams = map[string]*protocol.Stream{}
 	s.mu.Unlock()
 
+	for _, stream := range streams {
+		stream.Close()
+	}
+
 	for _, pendingResponse := range pending {
-		pendingResponse <- result{
+		select {
+		case pendingResponse <- result{
 			resp: nil,
 			err:  &protocol.Error{Type: protocol.TypeError, ID: "", Error: "tunnel_disconnected"},
+		}:
+		default:
 		}
 	}
 }
@@ -411,10 +513,7 @@ func (s *Server) reserveRequest() (*tunnel, string, chan result, bool) {
 }
 
 func (s *Server) writeTunnelRequest(ctx context.Context, activeTunnel *tunnel, req protocol.Request) error {
-	activeTunnel.writeMu.Lock()
-	defer activeTunnel.writeMu.Unlock()
-
-	err := wsjson.Write(ctx, activeTunnel.conn, req)
+	err := activeTunnel.fragments.Send(ctx, req)
 	if err != nil {
 		return fmt.Errorf("write tunnel request: %w", err)
 	}
@@ -477,36 +576,81 @@ func (s *Server) readLoop(ctx context.Context, activeTunnel *tunnel) {
 			continue
 		}
 
-		var (
-			requestID string
-			res       result
-		)
-
-		switch typ {
-		case protocol.TypeResponse:
-			var m protocol.Response
-			if json.Unmarshal(raw, &m) == nil {
-				requestID = m.ID
-				res.resp = &m
+		if protocol.IsFragment(typ) {
+			if !s.deliverFragment(ctx, activeTunnel, raw) {
+				return
 			}
-		case protocol.TypeError:
-			var m protocol.Error
-			if json.Unmarshal(raw, &m) == nil {
-				requestID = m.ID
-				res.err = &m
-			}
-		}
 
-		if requestID == "" {
 			continue
 		}
 
-		s.mu.Lock()
-		responseChannel := s.pending[requestID]
-		s.mu.Unlock()
+		if strings.HasPrefix(typ, "stream_") {
+			var message protocol.StreamMessage
+			if json.Unmarshal(raw, &message) != nil || s.deliverStream(message) != nil {
+				s.cfg.Log.Warn("tunnel_protocol_error")
 
-		if responseChannel != nil {
-			responseChannel <- res
+				return
+			}
+
+			continue
+		}
+
+		s.deliverBuffered(typ, raw)
+	}
+}
+
+func (s *Server) deliverFragment(ctx context.Context, activeTunnel *tunnel, raw json.RawMessage) bool {
+	var frame protocol.Fragment
+	if json.Unmarshal(raw, &frame) != nil {
+		return false
+	}
+
+	data, err := activeTunnel.fragments.Handle(ctx, frame)
+	if err != nil {
+		return false
+	}
+
+	if data != nil {
+		s.deliverBuffered(frame.Kind, data)
+		activeTunnel.fragments.Release(frame.Kind, frame.ID)
+	}
+
+	return true
+}
+
+func (s *Server) deliverBuffered(typ string, raw json.RawMessage) {
+	var (
+		requestID string
+		res       result
+	)
+
+	switch typ {
+	case protocol.TypeResponse:
+		var m protocol.Response
+		if json.Unmarshal(raw, &m) == nil {
+			requestID = m.ID
+			res.resp = &m
+		}
+	case protocol.TypeError:
+		var m protocol.Error
+		if json.Unmarshal(raw, &m) == nil {
+			requestID = m.ID
+			res.err = &m
+		}
+	}
+
+	if requestID == "" {
+		return
+	}
+
+	s.mu.Lock()
+	responseChannel := s.pending[requestID]
+	s.mu.Unlock()
+
+	if responseChannel != nil {
+		select {
+		case responseChannel <- res:
+		default:
 		}
 	}
 }
@@ -584,12 +728,12 @@ func (s *Server) writeErrorPage(response http.ResponseWriter, status int, name s
 }
 
 func (s *Server) sendCancel(ctx context.Context, activeTunnel *tunnel, requestID string) {
+	activeTunnel.fragments.Cancel(ctx, protocol.TypeResponse, requestID)
+
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), serverCancelWriteTimeout)
 	defer cancel()
 
-	activeTunnel.writeMu.Lock()
-	_ = wsjson.Write(ctx, activeTunnel.conn, protocol.Cancel{Type: protocol.TypeCancel, ID: requestID})
-	activeTunnel.writeMu.Unlock()
+	_ = activeTunnel.writer.Send(ctx, protocol.Cancel{Type: protocol.TypeCancel, ID: requestID}, true)
 }
 func (s *Server) consume(tok string) bool {
 	s.mu.Lock()

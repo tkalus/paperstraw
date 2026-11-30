@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -36,6 +37,7 @@ var (
 	errUpstreamHostRequired = errors.New("upstream URL must include a host")
 	errOriginPortRange      = errors.New("origin port out of range")
 	errSessionRejected      = errors.New("session rejected")
+	errStreamConfig         = errors.New("invalid gRPC stream limits")
 )
 
 const (
@@ -65,6 +67,11 @@ type Config struct {
 	WSPingInterval                      time.Duration
 	TelemetryPort                       int
 	PreserveHost                        bool
+	GRPCMaxStreams                      int
+	GRPCStreamTimeout                   time.Duration
+	GRPCIdleTimeout                     time.Duration
+	GRPCRootCAs                         *x509.CertPool
+	HTTPClient                          *http.Client
 	Log                                 *slog.Logger
 }
 
@@ -75,6 +82,7 @@ type Client struct {
 	hc      *http.Client
 	mu      sync.Mutex
 	cancels map[string]context.CancelFunc
+	budget  *protocol.ByteBudget
 	stats   telemetry
 }
 
@@ -107,6 +115,9 @@ type accessLogEntry struct {
 
 func New(cfg Config) (*Client, error) {
 	cfg = applyDefaults(cfg)
+	if cfg.GRPCMaxStreams < 1 || cfg.GRPCMaxStreams > 256 || cfg.GRPCStreamTimeout < 0 || cfg.GRPCIdleTimeout < 0 {
+		return nil, errStreamConfig
+	}
 
 	seed, err := auth.ReadSeedSource(cfg.AuthSeed)
 	if err != nil {
@@ -122,13 +133,23 @@ func New(cfg Config) (*Client, error) {
 	client.cfg = cfg
 	client.seed = seed
 	client.origin = origin
+
 	client.hc = new(http.Client)
+	if cfg.HTTPClient != nil {
+		client.hc = cfg.HTTPClient
+	}
+
 	client.cancels = map[string]context.CancelFunc{}
+	client.budget = protocol.NewByteBudget(protocol.DefaultStreamBudget)
 
 	return client, nil
 }
 
 func applyDefaults(cfg Config) Config {
+	if cfg.GRPCMaxStreams == 0 {
+		cfg.GRPCMaxStreams = 128
+	}
+
 	if cfg.ConnectTimeout == 0 {
 		cfg.ConnectTimeout = defaultClientConnectTimeout
 	}
@@ -209,17 +230,27 @@ func (c *Client) connectOnce(ctx context.Context) (bool, error) {
 
 	defer func() { _ = conn.CloseNow() }()
 
-	var writeMu sync.Mutex
+	conn.SetReadLimit(protocol.ReadLimit(sess.MaxRequestBodyBytes))
 
 	hbCtx, hbCancel := context.WithCancel(ctx)
 	defer hbCancel()
+
+	writer := protocol.NewWriter(hbCtx, func(ctx context.Context, message any) error {
+		return wsjson.Write(ctx, conn, message)
+	}, c.budget)
 
 	go c.heartbeat(hbCtx, conn)
 
 	c.recordConnected()
 	c.cfg.Log.Info("websocket_connected")
 
-	return false, c.readMessages(ctx, conn, &writeMu)
+	link, err := protocol.NewFragmentLink(writer, protocol.FragmentBudget(sess.MaxRequestBodyBytes), c.cfg.RequestTimeout)
+	if err != nil {
+		return false, fmt.Errorf("create fragment link: %w", err)
+	}
+	defer link.Close()
+
+	return false, c.readMessages(hbCtx, conn, writer, link)
 }
 
 func (c *Client) dial(ctx context.Context, sess *sessionResponse) (*websocket.Conn, bool, error) {
@@ -228,6 +259,7 @@ func (c *Client) dial(ctx context.Context, sess *sessionResponse) (*websocket.Co
 
 	dopts := new(websocket.DialOptions)
 	dopts.HTTPHeader = http.Header{"Authorization": {"Bearer " + sess.Token}}
+	dopts.HTTPClient = c.hc
 
 	conn, resp, err := websocket.Dial(dctx, sess.WebSocketURL, dopts)
 	if err != nil {
@@ -249,7 +281,12 @@ func (c *Client) dial(ctx context.Context, sess *sessionResponse) (*websocket.Co
 	return conn, false, nil
 }
 
-func (c *Client) readMessages(ctx context.Context, conn *websocket.Conn, writeMu *sync.Mutex) error {
+func (c *Client) readMessages(
+	ctx context.Context, conn *websocket.Conn, writer *protocol.Writer, link *protocol.FragmentLink,
+) error {
+	streams := newClientStreams()
+	defer streams.close()
+
 	for {
 		var raw json.RawMessage
 
@@ -260,23 +297,82 @@ func (c *Client) readMessages(ctx context.Context, conn *websocket.Conn, writeMu
 			return fmt.Errorf("read websocket message: %w", err)
 		}
 
-		typ, err := protocol.MessageType(raw)
+		err = c.processMessage(ctx, writer, streams, link, raw)
 		if err != nil {
-			continue
+			return err
+		}
+	}
+}
+
+func (c *Client) processMessage(
+	ctx context.Context, writer *protocol.Writer, streams *clientStreams, link *protocol.FragmentLink, raw json.RawMessage,
+) error {
+	typ, _ := protocol.MessageType(raw)
+
+	if protocol.IsFragment(typ) {
+		var frame protocol.Fragment
+
+		err := json.Unmarshal(raw, &frame)
+		if err != nil {
+			return fmt.Errorf("decode fragment: %w", err)
 		}
 
-		switch typ {
-		case protocol.TypeRequest:
-			var req protocol.Request
-			if json.Unmarshal(raw, &req) == nil {
-				go c.handleRequest(ctx, conn, writeMu, req)
-			}
-		case protocol.TypeCancel:
-			var msg protocol.Cancel
-			if json.Unmarshal(raw, &msg) == nil {
-				c.cancel(msg.ID)
-			}
+		data, err := link.Handle(ctx, frame)
+		if err != nil {
+			return fmt.Errorf("process fragment: %w", err)
 		}
+
+		if data != nil {
+			err = c.processMessage(ctx, writer, streams, link, data)
+			link.Release(frame.Kind, frame.ID)
+
+			return err
+		}
+
+		return nil
+	}
+
+	if strings.HasPrefix(typ, "stream_") {
+		return c.processStreamMessage(ctx, writer, streams, typ, raw)
+	}
+
+	switch typ {
+	case protocol.TypeRequest:
+		var req protocol.Request
+		if json.Unmarshal(raw, &req) == nil {
+			requestCtx, cancel := context.WithTimeout(ctx, c.cfg.RequestTimeout)
+			c.mu.Lock()
+			c.cancels[req.ID] = cancel
+
+			c.mu.Unlock()
+			go c.handleRequest(requestCtx, writer, link, req, cancel)
+		}
+	case protocol.TypeCancel:
+		var msg protocol.Cancel
+		if json.Unmarshal(raw, &msg) == nil {
+			link.Cancel(ctx, protocol.TypeRequest, msg.ID)
+			c.cancel(msg.ID)
+		}
+	}
+
+	return nil
+}
+
+func (c *Client) processStreamMessage(
+	ctx context.Context, writer *protocol.Writer, streams *clientStreams, typ string, raw json.RawMessage,
+) error {
+	var msg protocol.StreamMessage
+	if json.Unmarshal(raw, &msg) != nil {
+		return protocol.ErrStreamProtocol
+	}
+
+	switch typ {
+	case protocol.StreamOpen:
+		return c.openStream(ctx, writer, streams, msg)
+	case protocol.StreamData, protocol.StreamEnd, protocol.StreamCredit, protocol.StreamCancel:
+		return streams.deliver(msg)
+	default:
+		return protocol.ErrStreamProtocol
 	}
 }
 
@@ -304,9 +400,12 @@ func (c *Client) heartbeat(ctx context.Context, conn *websocket.Conn) {
 }
 
 type sessionResponse struct {
-	Token        string
-	WebSocketURL string
+	Token               string
+	WebSocketURL        string
+	MaxRequestBodyBytes int64
 }
+
+var errInvalidServerBodyLimit = errors.New("invalid server request body limit")
 
 func (c *Client) createSession(ctx context.Context) (*sessionResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.cfg.ConnectTimeout)
@@ -338,31 +437,40 @@ func (c *Client) createSession(ctx context.Context) (*sessionResponse, error) {
 		return nil, fmt.Errorf("decode session response: %w", err)
 	}
 
-	return &sessionResponse{Token: payload["token"], WebSocketURL: payload["websocket_url"]}, nil
+	bodyLimit, err := strconv.ParseInt(payload["max_request_body_bytes"], 10, 64)
+	if err != nil || bodyLimit < 0 {
+		return nil, errInvalidServerBodyLimit
+	}
+
+	return &sessionResponse{Token: payload["token"], WebSocketURL: payload["websocket_url"],
+		MaxRequestBodyBytes: bodyLimit}, nil
 }
 
 func (c *Client) handleRequest(
-	parent context.Context,
-	conn *websocket.Conn,
-	writeMu *sync.Mutex,
+	ctx context.Context,
+	writer *protocol.Writer,
+	link *protocol.FragmentLink,
 	msg protocol.Request,
+	cancel context.CancelFunc,
 ) {
-	ctx, cancel := context.WithTimeout(parent, c.cfg.RequestTimeout)
-	c.mu.Lock()
-	c.cancels[msg.ID] = cancel
-	c.mu.Unlock()
-
 	defer func() { cancel(); c.mu.Lock(); delete(c.cancels, msg.ID); c.mu.Unlock() }()
 
 	resp := c.forward(ctx, msg)
 
-	wctx, wc := context.WithTimeout(parent, websocketWriteTimeout)
-	defer wc()
+	if _, ok := resp.(protocol.Response); ok {
+		err := link.Send(ctx, resp)
+		if err != nil && ctx.Err() == nil {
+			wctx, wc := context.WithTimeout(ctx, websocketWriteTimeout)
+			defer wc()
 
-	writeMu.Lock()
-	defer writeMu.Unlock()
+			_ = writer.Send(wctx, protocol.Error{Type: protocol.TypeError, ID: msg.ID, Error: "response_transfer_failed"}, true)
+		}
+	} else {
+		wctx, wc := context.WithTimeout(ctx, websocketWriteTimeout)
+		defer wc()
 
-	_ = wsjson.Write(wctx, conn, resp)
+		_ = writer.Send(wctx, resp, true)
+	}
 }
 
 func (c *Client) forward(ctx context.Context, msg protocol.Request) any {

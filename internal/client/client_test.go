@@ -92,6 +92,11 @@ func testConfig(port string, upstreamURL string) client.Config {
 		WSPingInterval:       0,
 		TelemetryPort:        0,
 		PreserveHost:         false,
+		GRPCMaxStreams:       0,
+		GRPCStreamTimeout:    0,
+		GRPCIdleTimeout:      0,
+		GRPCRootCAs:          nil,
+		HTTPClient:           nil,
 		Log:                  slog.Default(),
 	}
 }

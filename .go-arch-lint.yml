@@ -8,10 +8,16 @@ components:
   auth: { in: internal/auth/** }
   client: { in: internal/client/** }
   httputil: { in: internal/httputil/** }
+  integration: { in: internal/integration/** }
   protocol: { in: internal/protocol/** }
   server: { in: internal/server/** }
 
 deps:
+  integration:
+    anyVendorDeps: true
+    mayDependOn:
+      - client
+      - server
   cmd:
     anyVendorDeps: true
     mayDependOn:
